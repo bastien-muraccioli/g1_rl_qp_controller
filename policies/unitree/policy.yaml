@@ -94,8 +94,8 @@ control:
   
   # Optional.
   vel_cmd_speed:
-    xy: 0.5
-    yaw: 1.0
+    xy: 0.3
+    yaw: 0.5
 
   # Optional unless a phase observation is used. Defaults to 1.0 s.
   phase_period: 0.6

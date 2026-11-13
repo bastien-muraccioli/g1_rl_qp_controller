@@ -148,15 +148,15 @@ private:
   std::string robotName_;
 
   // --- CBF-QP constraint parameters ---
-  double velPercent_ = 0.9; // Percentage of the max velocity taking account in the joint velocity constraint.
+  double velPercent_ = 0.99; // Percentage of the max velocity taking account in the joint velocity constraint.
   double dsPercent_ = 0.01; // Percentage of the max joint range taking account in the joint position limit constraint.
   double diPercent_ = 0.1; // Doesn't matter since di > ds. This variable is not used in the constraint dynamics.
 
   // --- CBF Gains ---
   // More details are explained in the paper cf. Readme.md. 
   // TODO(robot) : These values must be tuned depending on the robot.
-  double zeta_jointLimit_ = 1.1;
-  double lambda_jointLimit_ = 100.0; // Same gain for joint position limits and velocity limits.
+  double zeta_jointLimit_ = 1.3;
+  double lambda_jointLimit_ = 200.0; // Same gain for joint position limits and velocity limits.
   double zeta_selfCollision_ = 1.1;
   double lambda_selfCollision_ = 100.0;
 

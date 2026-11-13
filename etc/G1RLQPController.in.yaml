@@ -59,8 +59,8 @@ ObserverPipelines:
     - type: ExternalForcesObserver
       estimation_method: MomentumObserver
       use_forces_from_ft_sensors: false
-      residual_gain: 100 # 30
-      torque_source_type: CommandedTorque # MotorTorqueMeasurement
+      residual_gain: 50 # 30
+      torque_source_type: MotorTorqueMeasurement # MotorTorqueMeasurement # CommandedTorque
 
 states: {}
 transitions:
