@@ -22,6 +22,11 @@ robot:
 
 # QP solver options (mc_rtc, TVM backend)
 solver:
+  # hierarchical: each priority level is solved in the null-space of the levels above (TVM with LexLS), constraints
+  # at a level > 0 are kept as strictly as possible, whatever the weights of the tasks below them (see hierarchy).
+  # weighted (mc_rtc default): level 0 hard, levels >= 1 approximated with weights; it rejects the inequalities at a
+  # priority > 0, so set every priority of the hierarchy below back to 0 for the constraints and 1 for the task.
+  scheme: hierarchical
   # Status of the constraints after each solve: active rows (at a bound) and violations of every constraint
   # (kinematics, dynamics, collisions, contacts...). Off by default in mc_rtc.
   monitor_constraints:
@@ -32,6 +37,7 @@ solver:
 collisions:
   - type: collision
     useMinimal: true
+    priority: 1 # see hierarchy
 
 # Constraint examples. Keep only constraints supported by your robot and application.
 # constraints:
@@ -75,6 +81,21 @@ states: {}
 transitions:
   - [G1RLQPController_Initial, OK, G1RLQPController_Initial, Strict]
 init: G1RLQPController_Initial
+
+# Priority levels of the QP (solver: scheme: hierarchical), 0 is the highest:
+#   0: equation of motion, torque limits
+#   1: joint position limits, self-collisions (collisions: priority)
+#   2: joint velocity, acceleration and jerk limits
+#   3: TorqueJointTask
+# A level is never degraded for a lower one: the task only uses the freedom left by the limits.
+hierarchy:
+  dynamics: # parts of the dynamics constraint: bool (enabled) or {enabled, priority}
+    position: {priority: 1}
+    velocity: {priority: 2}
+    acceleration: {priority: 2}
+    jerk: {priority: 2}
+    torque: {priority: 0}
+  torque_joint_task: 3
 
 policies_root: "@CMAKE_CURRENT_SOURCE_DIR@/policies"
 default_policy: unitree

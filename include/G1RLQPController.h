@@ -1,8 +1,8 @@
 #pragma once
 
+#include "api.h"
 #include "policy/RLPolicyRuntime.h"
 #include "policy/RLStateRunner.h"
-#include "api.h"
 
 #include <Eigen/Core>
 
@@ -11,6 +11,7 @@
 #include <mc_tasks/TorqueJointTask.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -103,7 +104,7 @@ struct G1RLQPController_DLLAPI G1RLQPController : public mc_control::fsm::Contro
 
   /** @brief Total number of actuated joints (from robot().refJointOrder()). */
   int nbActuatedJoints = 0;
- 
+
   /**
    * @brief Joint names in mc_rtc's reference order (robot().refJointOrder()).
    *
@@ -114,7 +115,7 @@ struct G1RLQPController_DLLAPI G1RLQPController : public mc_control::fsm::Contro
 
   RLStateRunner rlStateRunner;
 
-  std::pair<sva::PTransformd, Eigen::Vector3d>  createContactAnchor(const mc_rbdyn::Robot & anchorRobot);
+  std::pair<sva::PTransformd, Eigen::Vector3d> createContactAnchor(const mc_rbdyn::Robot & anchorRobot);
 
 private:
   mc_rtc::Configuration config_;
@@ -136,6 +137,8 @@ private:
   /** @brief Log warnings when joint position/velocity/torque limits are exceeded. */
   void computeLimits();
   void updateDynamicConstraints();
+  /** Priority level of key in the hierarchy configuration section, if set */
+  std::optional<int> hierarchyPriority(const std::string & key) const;
   void updateSelfCollisionConstraints();
   void updateConstraints();
 
@@ -153,7 +156,7 @@ private:
   double diPercent_ = 0.1; // Doesn't matter since di > ds. This variable is not used in the constraint dynamics.
 
   // --- CBF Gains ---
-  // More details are explained in the paper cf. Readme.md. 
+  // More details are explained in the paper cf. Readme.md.
   // TODO(robot) : These values must be tuned depending on the robot.
   double zeta_jointLimit_ = 1.1;
   double lambda_jointLimit_ = 100.0; // Same gain for joint position limits and velocity limits.

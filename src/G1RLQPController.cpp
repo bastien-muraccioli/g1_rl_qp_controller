@@ -11,22 +11,24 @@
 
 #include <cmath>
 
-G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm,
-                                     double dt,
-                                     const mc_rtc::Configuration & config)
+G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm, double dt, const mc_rtc::Configuration & config)
 : mc_control::fsm::Controller(rm, dt, config, Backend::TVM)
 {
   config_ = config;
 
-  //Initialize Constraints
-  // These defaults provide joint-limit and self-collision protection
+  // Initialize Constraints
+  //  These defaults provide joint-limit and self-collision protection
   updateConstraints();
-  
+
   // Remove the default posture task created by the FSM
   solver().removeTask(getPostureTask(robot().name()));
   // Initialize Task
-  torqueJointTask = std::make_shared<mc_tasks::TorqueJointTask>(
-      solver(), robot().robotIndex(), 100.0, 1); // TODO(robot): tune stiffness/weight
+  torqueJointTask = std::make_shared<mc_tasks::TorqueJointTask>(solver(), robot().robotIndex(), 100.0,
+                                                                1); // TODO(robot): tune stiffness/weight
+  if(auto p = hierarchyPriority("torque_joint_task"))
+  {
+    torqueJointTask->priority(*p);
+  }
   solver().addTask(torqueJointTask);
   initializeRobotBasics();
 
@@ -48,8 +50,7 @@ bool G1RLQPController::run()
     RLuseKeyboardInputs();
 
   if(printLimits_) computeLimits();
-  bool run = mc_control::fsm::Controller::run(
-          mc_solver::FeedbackType::ClosedLoopIntegrateReal);
+  bool run = mc_control::fsm::Controller::run(mc_solver::FeedbackType::ClosedLoopIntegrateReal);
   if(byPassQPControl()) // Run RL without taking the QP into account
   {
     return true;
@@ -174,9 +175,15 @@ void G1RLQPController::activateQPControl(bool activate)
   rlRuntime_.setUseQP(activate);
 }
 
-rlqp::RLPolicyRuntime & G1RLQPController::rlRuntime() { return rlRuntime_; }
+rlqp::RLPolicyRuntime & G1RLQPController::rlRuntime()
+{
+  return rlRuntime_;
+}
 
-const rlqp::RLPolicyRuntime & G1RLQPController::rlRuntime() const { return rlRuntime_; }
+const rlqp::RLPolicyRuntime & G1RLQPController::rlRuntime() const
+{
+  return rlRuntime_;
+}
 
 void G1RLQPController::initializeRobotBasics()
 {
@@ -195,7 +202,8 @@ void G1RLQPController::initializeRobotBasics()
   nbActuatedJoints = static_cast<int>(jointNames.size());
   if(!datastore().has("anchorFrameFunction"))
   {
-    datastore().make_call("anchorFrameFunction", [this](const mc_rbdyn::Robot & real_robot) {return createContactAnchor(real_robot);});
+    datastore().make_call("anchorFrameFunction",
+                          [this](const mc_rbdyn::Robot & real_robot) { return createContactAnchor(real_robot); });
   }
 }
 
@@ -208,11 +216,11 @@ bool G1RLQPController::byPassQPControl()
   robot().forwardAcceleration();
 
   Eigen::VectorXd tau_rl = Eigen::VectorXd::Zero(nbActuatedJoints);
-  const std::vector<std::vector<double> > & q_mbc = robot().mbc().q;
-  const std::vector<std::vector<double> > & q_dot_mbc = robot().mbc().alpha;
+  const std::vector<std::vector<double>> & q_mbc = robot().mbc().q;
+  const std::vector<std::vector<double>> & q_dot_mbc = robot().mbc().alpha;
 
   int i = 0;
-  for(const auto &joint_name : jointNames)
+  for(const auto & joint_name : jointNames)
   {
     const double q = q_mbc[robot().jointIndexByName(joint_name)][0];
     const double q_dot = q_dot_mbc[robot().jointIndexByName(joint_name)][0];
@@ -238,7 +246,8 @@ void G1RLQPController::addLog()
   logger().addLogEntry("G1RLQPController_RL_qZero", [this]() { return rlRuntime_.q_zero(); });
   logger().addLogEntry("G1RLQPController_RL_currentObservation", [this]() { return rlRuntime_.currentObservation(); });
   logger().addLogEntry("G1RLQPController_RL_currentAction", [this]() { return rlRuntime_.currentAction(); });
-  logger().addLogEntry("G1RLQPController_RL_currentActionScaled", [this]() { return rlRuntime_.currentActionScaled(); });
+  logger().addLogEntry("G1RLQPController_RL_currentActionScaled",
+                       [this]() { return rlRuntime_.currentActionScaled(); });
   logger().addLogEntry("G1RLQPController_RL_actionScale", [this]() { return rlRuntime_.actionScale(); });
   logger().addLogEntry("G1RLQPController_RL_command", [this]() { return rlRuntime_.command(); });
 
@@ -258,159 +267,123 @@ void G1RLQPController::addLog()
 void G1RLQPController::addGui()
 {
   gui()->addElement(
-    {"G1RLQPController", "Policy"},
-    mc_rtc::gui::Label("Current policy", [this]() { return rlRuntime_.currentPolicyName(); }),
-    mc_rtc::gui::Label("Current policy folder", [this]() { return rlRuntime_.currentPolicyFolder(); }),
-    mc_rtc::gui::Label("Observation convention", [this]() { return rlRuntime_.conventionName(); }),
-    mc_rtc::gui::Label("Observation source", [this]() { return rlRuntime_.observationSource(); }),
-    mc_rtc::gui::Label("Base body", [this]() { return rlRuntime_.baseBody(); }),
-    mc_rtc::gui::Label("Observation size", [this]() { return rlRuntime_.observationSize(); }),
-    mc_rtc::gui::Label("Action size", [this]() { return rlRuntime_.actionSize(); }),
-    mc_rtc::gui::Label("Controlled action size", [this]() { return rlRuntime_.controlledActionSize(); }),
-    mc_rtc::gui::ComboInput(
-      "Select policy",
-      rlRuntime_.availablePolicyNames(),
-      [this]() { return rlRuntime_.currentPolicyName(); },
-      [this](const std::string & policyName) {
-        rlRuntime_.loadPolicyByName(policyName, *this, torqueJointTask);
-      }),
-    mc_rtc::gui::Button("Reload current policy", [this]() {
-      rlRuntime_.reloadCurrentPolicy(*this, torqueJointTask);
-    }));
+      {"G1RLQPController", "Policy"},
+      mc_rtc::gui::Label("Current policy", [this]() { return rlRuntime_.currentPolicyName(); }),
+      mc_rtc::gui::Label("Current policy folder", [this]() { return rlRuntime_.currentPolicyFolder(); }),
+      mc_rtc::gui::Label("Observation convention", [this]() { return rlRuntime_.conventionName(); }),
+      mc_rtc::gui::Label("Observation source", [this]() { return rlRuntime_.observationSource(); }),
+      mc_rtc::gui::Label("Base body", [this]() { return rlRuntime_.baseBody(); }),
+      mc_rtc::gui::Label("Observation size", [this]() { return rlRuntime_.observationSize(); }),
+      mc_rtc::gui::Label("Action size", [this]() { return rlRuntime_.actionSize(); }),
+      mc_rtc::gui::Label("Controlled action size", [this]() { return rlRuntime_.controlledActionSize(); }),
+      mc_rtc::gui::ComboInput(
+          "Select policy", rlRuntime_.availablePolicyNames(), [this]() { return rlRuntime_.currentPolicyName(); },
+          [this](const std::string & policyName) { rlRuntime_.loadPolicyByName(policyName, *this, torqueJointTask); }),
+      mc_rtc::gui::Button("Reload current policy",
+                          [this]() { rlRuntime_.reloadCurrentPolicy(*this, torqueJointTask); }));
+
+  gui()->addElement({"G1RLQPController", "PD Gains"},
+                    mc_rtc::gui::NumberSlider(
+                        "PD Gains Ratio", [this]() { return rlRuntime_.pdGainsRatio(); },
+                        [this](double v) { rlRuntime_.setPDGainsRatio(v, torqueJointTask); }, 0.0, 2.0),
+                    mc_rtc::gui::Label("Current kp", [this]() { return rlRuntime_.kp(); }),
+                    mc_rtc::gui::Label("Current kd", [this]() { return rlRuntime_.kd(); }));
 
   gui()->addElement(
-    {"G1RLQPController", "PD Gains"},
-    mc_rtc::gui::NumberSlider(
-      "PD Gains Ratio",
-      [this]() { return rlRuntime_.pdGainsRatio(); },
-      [this](double v) { rlRuntime_.setPDGainsRatio(v, torqueJointTask); },
-      0.0,
-      2.0),
-    mc_rtc::gui::Label("Current kp", [this]() { return rlRuntime_.kp(); }),
-    mc_rtc::gui::Label("Current kd", [this]() { return rlRuntime_.kd(); }));
+      {"G1RLQPController", "Control"},
+      mc_rtc::gui::Button("Toggle QP Control", [this]() { rlRuntime_.setUseQP(!rlRuntime_.useQP()); }),
+      mc_rtc::gui::Label("QP Control", [this]() { return rlRuntime_.useQP() ? "Enforced" : "Bypassed"; }),
+      mc_rtc::gui::Button("Toggle print joint limits", [this]() { printLimits_ = !printLimits_; }),
+      mc_rtc::gui::Label("Print joint limits", [this]() { return printLimits_ ? "Enabled" : "Disabled"; }),
+      mc_rtc::gui::NumberInput(
+          "Zeta self-collision", [this]() { return zeta_selfCollision_; },
+          [this](double v)
+          {
+            zeta_selfCollision_ = v;
+            updateSelfCollisionConstraints();
+          }),
+      mc_rtc::gui::NumberInput(
+          "Lambda self-collision", [this]() { return lambda_selfCollision_; },
+          [this](double v)
+          {
+            lambda_selfCollision_ = v;
+            updateSelfCollisionConstraints();
+          }),
+      mc_rtc::gui::NumberInput(
+          "Zeta joint limits", [this]() { return zeta_jointLimit_; },
+          [this](double v)
+          {
+            zeta_jointLimit_ = v;
+            updateDynamicConstraints();
+          }),
+      mc_rtc::gui::NumberInput(
+          "Lambda joint limits", [this]() { return lambda_jointLimit_; },
+          [this](double v)
+          {
+            lambda_jointLimit_ = v;
+            updateDynamicConstraints();
+          }),
+      mc_rtc::gui::NumberInput(
+          "Joint velocity limit (fraction of max)", [this]() { return velPercent_; },
+          [this](double v)
+          {
+            velPercent_ = std::min(v, 0.999);
+            mc_rtc::log::info("[G1RLQPController] Joint velocity limit fraction set to {}", velPercent_);
+            updateDynamicConstraints();
+          }),
+      mc_rtc::gui::NumberInput(
+          "Joint limit stop distance (fraction of range)", [this]() { return dsPercent_; },
+          [this](double v)
+          {
+            dsPercent_ = std::min(v, 0.99);
+            diPercent_ = std::min(dsPercent_ * 2.0, 0.999); // Ensure di > ds
+            mc_rtc::log::info("[G1RLQPController] ds set to {}", dsPercent_);
+            mc_rtc::log::info("[G1RLQPController] di set to {}", diPercent_);
+            updateDynamicConstraints();
+          }));
+
+  gui()->addElement({"G1RLQPController", "Runtime"},
+                    mc_rtc::gui::Label("Controller period [s]", [this]() { return timeStep; }),
+                    mc_rtc::gui::Label("Controller rate [Hz]", [this]() { return 1.0 / timeStep; }),
+                    mc_rtc::gui::Label("Policy period [s]", [this]() { return rlRuntime_.policyStepSize(); }),
+                    mc_rtc::gui::Label("Policy rate [Hz]", [this]() { return rlRuntime_.policyRate(); }),
+                    mc_rtc::gui::Label("Policy updates", [this]() { return rlRuntime_.policyUpdateCount(); }),
+                    mc_rtc::gui::Label("Phase", [this]() { return rlRuntime_.phase(); }));
 
   gui()->addElement(
-    {"G1RLQPController", "Control"},
-    mc_rtc::gui::Button("Toggle QP Control", [this]() {
-      rlRuntime_.setUseQP(!rlRuntime_.useQP());
-    }),
-    mc_rtc::gui::Label("QP Control", [this]() {
-      return rlRuntime_.useQP() ? "Enforced" : "Bypassed";
-    }),
-    mc_rtc::gui::Button("Toggle print joint limits", [this]() {
-      printLimits_ = !printLimits_;
-    }),
-    mc_rtc::gui::Label("Print joint limits", [this]() {
-      return printLimits_ ? "Enabled" : "Disabled";
-    }),
-    mc_rtc::gui::NumberInput(
-      "Zeta self-collision",
-      [this]() { return zeta_selfCollision_; },
-      [this](double v) { 
-        zeta_selfCollision_ = v;
-        updateSelfCollisionConstraints();
-      }),
-    mc_rtc::gui::NumberInput(
-      "Lambda self-collision",
-      [this]() { return lambda_selfCollision_; },
-      [this](double v) { 
-        lambda_selfCollision_ = v;
-        updateSelfCollisionConstraints();
-      }),
-    mc_rtc::gui::NumberInput(
-      "Zeta joint limits",
-      [this]() { return zeta_jointLimit_; },
-      [this](double v) { 
-        zeta_jointLimit_ = v;
-        updateDynamicConstraints();
-      }),
-    mc_rtc::gui::NumberInput(
-      "Lambda joint limits",
-      [this]() { return lambda_jointLimit_; },
-      [this](double v) {
-        lambda_jointLimit_ = v;
-        updateDynamicConstraints();
-      }),
-    mc_rtc::gui::NumberInput(
-      "Joint velocity limit (fraction of max)",
-      [this]() { return velPercent_; },
-      [this](double v) {
-        velPercent_ = std::min(v, 0.999);
-        mc_rtc::log::info("[G1RLQPController] Joint velocity limit fraction set to {}", velPercent_);
-        updateDynamicConstraints();
-      }),
-    mc_rtc::gui::NumberInput(
-      "Joint limit stop distance (fraction of range)",
-      [this]() { return dsPercent_; },
-      [this](double v) {
-        dsPercent_ = std::min(v, 0.99);
-        diPercent_ = std::min(dsPercent_ * 2.0, 0.999); // Ensure di > ds 
-        mc_rtc::log::info("[G1RLQPController] ds set to {}", dsPercent_);
-        mc_rtc::log::info("[G1RLQPController] di set to {}", diPercent_);
-        updateDynamicConstraints();
-      })
-  );
-
-  gui()->addElement(
-    {"G1RLQPController", "Runtime"},
-    mc_rtc::gui::Label("Controller period [s]", [this]() { return timeStep; }),
-    mc_rtc::gui::Label("Controller rate [Hz]", [this]() { return 1.0 / timeStep; }),
-    mc_rtc::gui::Label("Policy period [s]", [this]() { return rlRuntime_.policyStepSize(); }),
-    mc_rtc::gui::Label("Policy rate [Hz]", [this]() { return rlRuntime_.policyRate(); }),
-    mc_rtc::gui::Label("Policy updates", [this]() { return rlRuntime_.policyUpdateCount(); }),
-    mc_rtc::gui::Label("Phase", [this]() { return rlRuntime_.phase(); }));
-
-  gui()->addElement(
-    {"G1RLQPController", "Command"},
-    mc_rtc::gui::Button(
-        "Toggle Joystick Plugin",
-        [this]()
-        {
-          toggleJoystick = !toggleJoystick;
-          if(toggleJoystick)
-            toggleKeyboard = false;
-        }),
-    mc_rtc::gui::Label(
-        "Current velocity control mode",
-        [this]()
-        {
-          if(toggleKeyboard)
-            return std::string{"Keyboard"};
-          if(toggleJoystick && controllerAvailable)
-            return std::string{"mc_joystick_plugin"};
-          return std::string{"GUI"};
-        }),
-    mc_rtc::gui::Button(
-        "Toggle Keyboard",
-        [this]()
-        {
-          toggleKeyboard = !toggleKeyboard;
-          if(toggleKeyboard)
-            toggleJoystick = false;
-        }),
-    mc_rtc::gui::Label(
-        "Joystick plugin available",
-        [this]() { return controllerAvailable ? "Yes" : "No"; }),
-    mc_rtc::gui::Label("Command values", []() { return std::string(" "); }),
-    mc_rtc::gui::NumberInput(
-      "vx",
-      [this]() { return rlRuntime_.command()(0); },
-      [this](double v) { rlRuntime_.command()(0) = v; }),
-    mc_rtc::gui::NumberInput(
-      "vy",
-      [this]() { return rlRuntime_.command()(1); },
-      [this](double v) { rlRuntime_.command()(1) = v; }),
-    mc_rtc::gui::NumberInput(
-      "yaw_rate",
-      [this]() { return rlRuntime_.command()(2); },
-      [this](double v) { rlRuntime_.command()(2) = v; }),
-    mc_rtc::gui::Label("Max values", []() { return std::string(" "); }),
-    mc_rtc::gui::NumberInput(
-        "max_vel_cmd",
-        [this]() { return maxVelCmd; }, [this](double v) { maxVelCmd = v; }),
-    mc_rtc::gui::NumberInput(
-        "max_yaw_cmd",
-        [this]() { return maxYawCmd; }, [this](double v) { maxYawCmd = v; }));
+      {"G1RLQPController", "Command"},
+      mc_rtc::gui::Button("Toggle Joystick Plugin",
+                          [this]()
+                          {
+                            toggleJoystick = !toggleJoystick;
+                            if(toggleJoystick) toggleKeyboard = false;
+                          }),
+      mc_rtc::gui::Label("Current velocity control mode",
+                         [this]()
+                         {
+                           if(toggleKeyboard) return std::string{"Keyboard"};
+                           if(toggleJoystick && controllerAvailable) return std::string{"mc_joystick_plugin"};
+                           return std::string{"GUI"};
+                         }),
+      mc_rtc::gui::Button("Toggle Keyboard",
+                          [this]()
+                          {
+                            toggleKeyboard = !toggleKeyboard;
+                            if(toggleKeyboard) toggleJoystick = false;
+                          }),
+      mc_rtc::gui::Label("Joystick plugin available", [this]() { return controllerAvailable ? "Yes" : "No"; }),
+      mc_rtc::gui::Label("Command values", []() { return std::string(" "); }),
+      mc_rtc::gui::NumberInput(
+          "vx", [this]() { return rlRuntime_.command()(0); }, [this](double v) { rlRuntime_.command()(0) = v; }),
+      mc_rtc::gui::NumberInput(
+          "vy", [this]() { return rlRuntime_.command()(1); }, [this](double v) { rlRuntime_.command()(1) = v; }),
+      mc_rtc::gui::NumberInput(
+          "yaw_rate", [this]() { return rlRuntime_.command()(2); }, [this](double v) { rlRuntime_.command()(2) = v; }),
+      mc_rtc::gui::Label("Max values", []() { return std::string(" "); }),
+      mc_rtc::gui::NumberInput(
+          "max_vel_cmd", [this]() { return maxVelCmd; }, [this](double v) { maxVelCmd = v; }),
+      mc_rtc::gui::NumberInput(
+          "max_yaw_cmd", [this]() { return maxYawCmd; }, [this](double v) { maxYawCmd = v; }));
 }
 
 void G1RLQPController::computeLimits()
@@ -419,18 +392,18 @@ void G1RLQPController::computeLimits()
 
   mc_rbdyn::Robot & real_robot = realRobot(robotName_);
 
-  const std::vector<std::vector<double> > & currentPos = real_robot.q();
-  const std::vector<std::vector<double> > & currentVel = real_robot.alpha();
-  const std::vector<std::vector<double> > & currentTau = real_robot.jointTorque();
+  const std::vector<std::vector<double>> & currentPos = real_robot.q();
+  const std::vector<std::vector<double>> & currentVel = real_robot.alpha();
+  const std::vector<std::vector<double>> & currentTau = real_robot.jointTorque();
 
-  const std::vector<std::vector<double> > & qLimLower = real_robot.ql();
-  const std::vector<std::vector<double> > & qLimUpper = real_robot.qu();
+  const std::vector<std::vector<double>> & qLimLower = real_robot.ql();
+  const std::vector<std::vector<double>> & qLimUpper = real_robot.qu();
 
-  const std::vector<std::vector<double> > & qDotLimLower = real_robot.vl();
-  const std::vector<std::vector<double> > & qDotLimUpper = real_robot.vu();
+  const std::vector<std::vector<double>> & qDotLimLower = real_robot.vl();
+  const std::vector<std::vector<double>> & qDotLimUpper = real_robot.vu();
 
-  const std::vector<std::vector<double> > & tauLimLower = real_robot.tl();
-  const std::vector<std::vector<double> > & tauLimUpper = real_robot.tu();
+  const std::vector<std::vector<double>> & tauLimLower = real_robot.tl();
+  const std::vector<std::vector<double>> & tauLimUpper = real_robot.tu();
 
   for(size_t j = 0; j < jointNames.size(); ++j)
   {
@@ -451,56 +424,38 @@ void G1RLQPController::computeLimits()
 
     if(currentPos[idx][0] > posLimitUp + epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} position upper limit breached: currentPos = {}, limit = {}",
-        joint,
-        currentPos[idx][0],
-        posLimitUp);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} position upper limit breached: currentPos = {}, limit = {}",
+                           joint, currentPos[idx][0], posLimitUp);
     }
 
     if(currentPos[idx][0] < posLimitLow - epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} position lower limit breached: currentPos = {}, limit = {}",
-        joint,
-        currentPos[idx][0],
-        posLimitLow);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} position lower limit breached: currentPos = {}, limit = {}",
+                           joint, currentPos[idx][0], posLimitLow);
     }
 
     if(currentVel[idx][0] > velLimitUp + epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} velocity upper limit breached: currentVel = {}, limit = {}",
-        joint,
-        currentVel[idx][0],
-        velLimitUp);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} velocity upper limit breached: currentVel = {}, limit = {}",
+                           joint, currentVel[idx][0], velLimitUp);
     }
 
     if(currentVel[idx][0] < velLimitLow - epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} velocity lower limit breached: currentVel = {}, limit = {}",
-        joint,
-        currentVel[idx][0],
-        velLimitLow);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} velocity lower limit breached: currentVel = {}, limit = {}",
+                           joint, currentVel[idx][0], velLimitLow);
     }
 
     if(currentTau[idx][0] > tauLimitUp + epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} torque upper limit breached: currentTau = {}, limit = {}",
-        joint,
-        currentTau[idx][0],
-        tauLimitUp);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} torque upper limit breached: currentTau = {}, limit = {}",
+                           joint, currentTau[idx][0], tauLimitUp);
     }
 
     if(currentTau[idx][0] < tauLimitLow - epsilon)
     {
-      mc_rtc::log::warning(
-        "[G1RLQPController] Joint {} torque lower limit breached: currentTau = {}, limit = {}",
-        joint,
-        currentTau[idx][0],
-        tauLimitLow);
+      mc_rtc::log::warning("[G1RLQPController] Joint {} torque lower limit breached: currentTau = {}, limit = {}",
+                           joint, currentTau[idx][0], tauLimitLow);
     }
   }
 }
@@ -515,19 +470,19 @@ std::pair<sva::PTransformd, Eigen::Vector3d> G1RLQPController::createContactAnch
 
   int right_knee_index = int(robot().jointIndexByName("right_knee_joint")) + 5;
   int left_knee_index = int(robot().jointIndexByName("left_knee_joint")) + 5;
-  double tau_ext_knee_r =  abs(robot().externalTorques()[right_knee_index]);
-  double tau_ext_knee_l =  abs(robot().externalTorques()[left_knee_index]);
-  double leftFootRatio = tau_ext_knee_l/(tau_ext_knee_r+tau_ext_knee_l);
+  double tau_ext_knee_r = abs(robot().externalTorques()[right_knee_index]);
+  double tau_ext_knee_l = abs(robot().externalTorques()[left_knee_index]);
+  double leftFootRatio = tau_ext_knee_l / (tau_ext_knee_r + tau_ext_knee_l);
   if(tau_ext_knee_r + tau_ext_knee_l < 0.02)
   {
     leftFootRatio = 0.5;
   }
-         
+
   Eigen::VectorXd w_r = X_foot_r.translation();
   Eigen::VectorXd w_l = X_foot_l.translation();
-  Eigen::VectorXd contact_anchor = (w_r * (1 - leftFootRatio) + w_l * leftFootRatio)  ;
+  Eigen::VectorXd contact_anchor = (w_r * (1 - leftFootRatio) + w_l * leftFootRatio);
   Eigen::VectorXd anchor_vel = (v_foot_r.linear() * (1 - leftFootRatio) + v_foot_l.linear() * leftFootRatio);
-  contactAnchorTf_ = sva::PTransformd(Eigen::Matrix3d::Identity(), contact_anchor); 
+  contactAnchorTf_ = sva::PTransformd(Eigen::Matrix3d::Identity(), contact_anchor);
 
   return {contactAnchorTf_, anchor_vel};
 }
@@ -535,9 +490,29 @@ std::pair<sva::PTransformd, Eigen::Vector3d> G1RLQPController::createContactAnch
 void G1RLQPController::updateDynamicConstraints()
 {
   solver().removeConstraintSet(dynamicsConstraint);
-  dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(
-    new mc_solver::DynamicsConstraint(robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_, true));
+  dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(new mc_solver::DynamicsConstraint(
+      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_, true));
+  // Parts (position, velocity, acceleration, jerk, torque limits) and their priority levels
+  if(auto hierarchy = config_.find("hierarchy"))
+  {
+    if(auto dynamics = hierarchy->find("dynamics"))
+    {
+      dynamicsConstraint->configure(*dynamics);
+    }
+  }
   solver().addConstraintSet(dynamicsConstraint);
+}
+
+std::optional<int> G1RLQPController::hierarchyPriority(const std::string & key) const
+{
+  if(auto hierarchy = config_.find("hierarchy"))
+  {
+    if(auto p = hierarchy->find(key))
+    {
+      return static_cast<int>(*p);
+    }
+  }
+  return std::nullopt;
 }
 
 void G1RLQPController::updateSelfCollisionConstraints()
