@@ -20,6 +20,15 @@ robot:
   # realRobot is usually appropriate on hardware; robot can be useful in simulation.
   observation_source: realRobot
 
+# QP solver options (mc_rtc, TVM backend)
+solver:
+  # Status of the constraints after each solve: active rows (at a bound) and violations of every constraint
+  # (kinematics, dynamics, collisions, contacts...). Off by default in mc_rtc.
+  monitor_constraints:
+    log: true # QPConstraint_<name>_{active,violation,nActive,maxViolation}
+    gui: true # Solver > Constraints
+    tolerance: 1.0e-6 # a row is active within tolerance * max(1, |bound|) of its bound
+
 collisions:
   - type: collision
     useMinimal: true
