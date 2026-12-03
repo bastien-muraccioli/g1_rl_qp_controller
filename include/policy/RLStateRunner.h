@@ -1,6 +1,6 @@
 #pragma once
-#include <Eigen/Core>
 #include <mc_control/fsm/State.h>
+#include <Eigen/Core>
 #include <string>
 
 /**
@@ -24,15 +24,21 @@
  *
  */
 struct RLStateRunner
-{  
+{
   /**
    * @brief Called when an RL FSM state starts.
    *
-   * Resets syncTime_ to trigger an immediate policy inference on the first run(),
+   * If resetPolicy is true, resets syncTime_ to trigger an immediate policy inference on the first run(),
    * adds policy info to the GUI, and calls initializeRLObservation() to populate
-   * history buffers with the current robot state.
+   * history buffers with the current robot state. With resetPolicy false the policy keeps running
+   * with its current history (seamless switch between RL states while the robot moves).
    */
-  void start(mc_control::fsm::Controller & ctl_, const std::string & state_name);
+  void start(mc_control::fsm::Controller & ctl_, const std::string & state_name, bool resetPolicy = true);
+
+  /**
+   * @brief Called when an RL FSM state ends: removes the state's GUI category.
+   */
+  void teardown(mc_control::fsm::Controller & ctl_);
 
   /**
    * @brief Called every controller timestep while an RL FSM state is active.
@@ -46,9 +52,9 @@ struct RLStateRunner
    * Between inference steps, q_rl is held constant. The PD torque is recomputed
    * at every controller timestep using fresh joint state (equivalent to a real
    * onboard PD loop running faster than the policy).
-    */
+   */
   void run(mc_control::fsm::Controller & ctl_);
 
-  private:
-   std::string stateName_;
+private:
+  std::string stateName_;
 };

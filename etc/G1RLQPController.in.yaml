@@ -24,11 +24,17 @@ collisions:
   - type: collision
     useMinimal: true
 
-# Constraint examples. Keep only constraints supported by your robot and application.
-# constraints:
-#   - type: contact
-#     contactType: acceleration
-#   - type: compoundJoint
+# Kinematic contact constraint (zero relative acceleration at the contacts) used by the QP foot contacts
+# (qp_contacts): without it the contact forces would act as free actuators. No effect while there is no contact.
+# weight > 0: soft, a task of that weight (foot acceleration error, m/s^2 and rad/s^2) solved with the other tasks,
+# so that a contact detected by the observer but not followed by the policy (heel/toe roll, early liftoff) cannot
+# make the QP infeasible. The friction cones (and CoP in the sole) stay hard constraints. weight 0: hard constraint.
+# Scale: 1e6 trades ~0.1 m/s^2 of foot acceleration for ~30 Nm of deviation from the TorqueJointTask (weight 10).
+# (No compoundJoint constraint: the G1 module declares no compound joints.)
+constraints:
+  - type: contact
+    contactType: acceleration
+    weight: 1.0e6
 
 ObserverPipelines:
   name: MainPipeline
@@ -62,10 +68,131 @@ ObserverPipelines:
       residual_gain: 100 # 30
       torque_source_type: CommandedTorque # MotorTorqueMeasurement
 
-states: {}
+# RL states with Cartesian tasks at the feet (G1RLQPController_FeetTask).
+# tau_d = Kp (q_rl - q) - Kd qdot is the RL joint PD torque. The TorqueJointTask keeps every joint with a weight
+# (torque_joint_weight) lower than the feet tasks one (feet_tasks/weight), so the feet tasks have priority.
+# Switch between states with "FSM > Force transition" in the GUI.
+states:
+  RL_WrenchTask:
+    base: G1RLQPController_FeetTask
+    task: WrenchTask
+  RL_StaticWrenchTask:
+    base: G1RLQPController_FeetTask
+    task: StaticWrenchTask
+  # Test state: the Initial RL state with the QP foot contacts (qp_contacts) and their force offset
+  RL_QPContacts:
+    base: G1RLQPController_Initial
+    qpContacts: true
+    qpContactOffset: true
+  # Test state: RL_WrenchTask + capture-point (DCM) barrier with the implicit contact model (no contact in the QP)
+  RL_WrenchTask_DCMBarrier:
+    base: G1RLQPController_FeetTask
+    task: WrenchTask
+    qpContacts: false
+    dcmBarrier: true
+  # Test state: RL_QPContacts + capture-point (DCM) barrier
+  RL_DCMBarrier:
+    base: G1RLQPController_Initial
+    qpContacts: true
+    qpContactOffset: true
+    dcmBarrier: true
+  # StaticWrenchTask (stance) and WrenchTask (swing) at each foot, weights blended with the foot contact level
+  RL_ContactBlend:
+    base: G1RLQPController_FeetTask
+    task: ContactBlend
+    minRatio: 0.001 # weight floor, fraction of feet_tasks/weight
 transitions:
   - [G1RLQPController_Initial, OK, G1RLQPController_Initial, Strict]
-init: G1RLQPController_Initial
+  - [G1RLQPController_Initial, WrenchTask, RL_WrenchTask, Strict]
+  - [G1RLQPController_Initial, StaticWrenchTask, RL_StaticWrenchTask, Strict]
+  - [G1RLQPController_Initial, ContactBlend, RL_ContactBlend, Strict]
+  - [RL_WrenchTask, OK, G1RLQPController_Initial, Strict]
+  - [RL_StaticWrenchTask, OK, G1RLQPController_Initial, Strict]
+  - [RL_ContactBlend, OK, G1RLQPController_Initial, Strict]
+  - [RL_QPContacts, OK, G1RLQPController_Initial, Strict]
+  - [G1RLQPController_Initial, QPContacts, RL_QPContacts, Strict]
+  - [RL_DCMBarrier, OK, G1RLQPController_Initial, Strict]
+  - [G1RLQPController_Initial, DCMBarrier, RL_DCMBarrier, Strict]
+  - [RL_WrenchTask_DCMBarrier, OK, G1RLQPController_Initial, Strict]
+  - [G1RLQPController_Initial, WrenchTaskDCMBarrier, RL_WrenchTask_DCMBarrier, Strict]
+init: RL_WrenchTask_DCMBarrier # test state (previously RL_DCMBarrier, originally G1RLQPController_Initial)
+
+# Weight of the TorqueJointTask (alone in the Initial state, under the feet tasks in the RL_<Task> states)
+torque_joint_weight: 10.0
+
+# Cartesian tasks at the feet
+feet_tasks:
+  frames: [left_ankle_roll_link, right_ankle_roll_link] # [left, right]
+  weight: 10000.0
+
+# Per-foot contact estimate from the external joint torques of each leg (tau_ext,leg = J^T f, foot frame).
+# The same normal forces give the tilt anchor frame (load ratio f_L / (f_L + f_R)) and the contact level of the
+# RL_ContactBlend state: c = clamp((f_n - force_low) / (force_high - force_low), 0, 1).
+contact_estimation:
+  force_low: 30.0 # [N] (G1 ~35 kg: ~170 N per foot in double support)
+  force_high: 100.0 # [N]
+  pinv_damping: 0.01
+
+# Foot contacts in the QP (friction cones and CoP in the soles), added/removed from the normal force estimate above
+# with a hysteresis. The dynamics keep the whole observed tau_ext:
+#   M qdd + C - tau_ext - sum J_c^T (F_c - F_hat_c) = tau
+# F_c is the total contact force (cones apply to it), F_hat_c the contact force already in tau_ext (leg estimate).
+qp_contacts:
+  enabled: false # also toggled in the GUI (G1RLQPController > Contacts)
+  surfaces: [LeftFoot, RightFoot] # [left, right]
+  env_robot: ground
+  env_surface: AllGround
+  friction: 1.0 # MuJoCo default geom friction; set to the measured one on hardware
+  # A contact is kept while its estimated wrench is in the contact wrench cone (normal force > remove_force, CoP in
+  # the sole, |f_t| / f_n < friction): when the foot rolls on the toe/heel or slips the fixed sole contact is removed.
+  # It is added when f_n > add_force, CoP cop_margin inside the sole and |f_t| / f_n < friction_margin * friction.
+  add_force: 100.0 # [N]
+  remove_force: 30.0 # [N]
+  cop_margin: 0.02 # [m] add a contact only with its CoP this far inside the sole
+  cop_keep_margin: 0.005 # [m] remove it when its CoP gets this close to the sole edge (the foot starts rolling)
+  friction_margin: 0.8
+  offset: true # F_hat_c; false: F_c is the change of the contact force with respect to the observed one
+
+# Capture-point (DCM) control barrier function: xi = c + cdot / omega stays in the convex hull of the soles of the QP
+# contacts (qp_contacts), n_i^T xidot + gamma h_i >= 0 (linear in qdd), omega = sqrt(g / CoM height above the soles).
+# It acts on the CoM acceleration, which only contact forces can change: through a contact model (contact_model).
+dcm_barrier:
+  enabled: false # also toggled in the GUI (G1RLQPController > DCM barrier) and by the test states
+  # implicit: the barrier is written on tau with the contact-consistent dynamics of the feet detected in contact
+  # (qp_contacts thresholds), the QP has no contact and tau_RL is only changed when the barrier is active (contact
+  # model bilateral: no friction/CoP limits). qp: written on qdd with the QP contacts (needs qp_contacts enabled).
+  contact_model: implicit
+  # Region of the DCM (single_support):
+  #  capture: one-step capture region, every sole in contact enlarged by step_reach * exp(-omega * min_step_time), in
+  #           single and double support (hull of them): the DCM may leave the soles to step, but not beyond what one
+  #           step can still capture; a touchdown never shrinks the region (double support: hull of both soles if not)
+  #  support: stance sole only (prevents stepping); none: barrier off in single support
+  single_support: capture
+  step_reach: # [m] in the stance foot frame
+    forward: 0.35
+    backward: 0.25
+    outward: 0.30 # away from the other foot
+    inward: 0.05 # toward the other foot (the swing foot cannot cross the stance leg)
+  min_step_time: 0.25 # [s] shortest swing of the policy
+  min_com_height: 0.4 # [m] CoM height above the soles below which the robot is considered fallen: barrier off
+  max_violation: 0.1 # [m] DCM distance outside the region beyond which it is not capturable: barrier off
+  # Standing only: while walking the DCM leads the stance foot (~v / omega) outside any capture region we can guess for
+  # the policy: the barrier would fight every step. Active once the command norm stayed below standing_command for
+  # standing_delay (end of the gait)
+  standing_only: true
+  standing_command: 0.05 # [m/s, rad/s]
+  standing_delay: 1.0 # [s]
+  # Feet in contact for the implicit model: added above add_force, kept while the normal force > keep_force or the
+  # foot stays on the ground (sole within height of the lowest foot and slower than velocity), so that an unloaded
+  # foot still on the ground stays in the model (push). Unilaterality rows keep the correction of tau_RL from making
+  # a foot pull on the ground.
+  contact:
+    add_force: 30.0 # [N]
+    keep_force: 10.0 # [N]
+    height: 0.005 # [m]
+    velocity: 0.1 # [m/s]
+  gamma: 5.0 # [1/s] how fast the DCM may approach an edge
+  weight: 1.0e7 # slack task weight (soft barrier: never infeasible); <= 0: hard barrier
 
 policies_root: "@CMAKE_CURRENT_SOURCE_DIR@/policies"
 default_policy: unitree
