@@ -17,6 +17,10 @@ G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm, double dt, const
 : mc_control::fsm::Controller(rm, dt, config, Backend::TVM)
 {
   config_ = config;
+  if(config_.has("compensate_ext_torques"))
+  {
+    compensateExtTorques_ = config_("compensate_ext_torques");
+  }
 
   // Initialize Constraints
   //  These defaults provide joint-limit and self-collision protection
@@ -267,8 +271,13 @@ void G1RLQPController::initializeFeetTasks()
 
 void G1RLQPController::updateFeetTargets()
 {
-  const auto & mb = robot().mb();
-  const auto & mbc = robot().mbc();
+  // Real state: the FSM states run before the solver resets robot() to realRobot() (ClosedLoopIntegrateReal), so
+  // robot() still holds the integrated state q + qdot dt, qdot + qddot dt of the previous iteration here. Its qdot
+  // contains the previous predicted qddot, which is ill-determined on the light distal joints (ankle roll,
+  // H_ii ~ 4e-4 kg m^2): Kd qdot would feed it back into the feet targets with a one-step delay and a gain
+  // Kd dt / H_ii >> 1. The TorqueJointTask is updated after the reset and uses the real state too.
+  const auto & mb = realRobot().mb();
+  const auto & mbc = realRobot().mbc();
   const auto & q_rl = rlRuntime_.q_rl();
   const auto & kp = rlRuntime_.kp();
   const auto & kd = rlRuntime_.kd();
@@ -420,6 +429,9 @@ void G1RLQPController::addGui()
       {"G1RLQPController", "Control"},
       mc_rtc::gui::Button("Toggle QP Control", [this]() { rlRuntime_.setUseQP(!rlRuntime_.useQP()); }),
       mc_rtc::gui::Label("QP Control", [this]() { return rlRuntime_.useQP() ? "Enforced" : "Bypassed"; }),
+      mc_rtc::gui::Checkbox(
+          "External torques in the dynamics (tau_ext)", [this]() { return compensateExtTorques_; },
+          [this]() { setCompensateExtTorques(!compensateExtTorques_); }),
       mc_rtc::gui::Button("Toggle print joint limits", [this]() { printLimits_ = !printLimits_; }),
       mc_rtc::gui::Label("Print joint limits", [this]() { return printLimits_ ? "Enabled" : "Disabled"; }),
       mc_rtc::gui::NumberInput(
@@ -858,12 +870,21 @@ void StateOverrides::configure(const mc_rtc::Configuration & config)
   {
     qpContactOffset_ = static_cast<bool>(config("qpContactOffset"));
   }
+  if(config.has("compensateExtTorques"))
+  {
+    compensateExtTorques_ = static_cast<bool>(config("compensateExtTorques"));
+  }
 }
 
 void StateOverrides::apply(G1RLQPController & ctl, const std::string & state)
 {
   prevQPContacts_ = ctl.qpContacts.enabled;
   prevQPContactOffset_ = ctl.qpContacts.useOffset;
+  prevCompensateExtTorques_ = ctl.compensateExtTorques();
+  if(compensateExtTorques_)
+  {
+    ctl.setCompensateExtTorques(*compensateExtTorques_);
+  }
   if(qpContacts_)
   {
     ctl.qpContacts.enabled = *qpContacts_;
@@ -872,8 +893,8 @@ void StateOverrides::apply(G1RLQPController & ctl, const std::string & state)
   {
     ctl.qpContacts.useOffset = *qpContactOffset_;
   }
-  mc_rtc::log::info("[{}] QP foot contacts {}, contact force offset {}", state, ctl.qpContacts.enabled,
-                    ctl.qpContacts.useOffset);
+  mc_rtc::log::info("[{}] QP foot contacts {}, contact force offset {}, tau_ext in the dynamics {}", state,
+                    ctl.qpContacts.enabled, ctl.qpContacts.useOffset, ctl.compensateExtTorques());
 }
 
 void StateOverrides::restore(G1RLQPController & ctl)
@@ -885,6 +906,10 @@ void StateOverrides::restore(G1RLQPController & ctl)
   if(qpContactOffset_)
   {
     ctl.qpContacts.useOffset = prevQPContactOffset_;
+  }
+  if(compensateExtTorques_)
+  {
+    ctl.setCompensateExtTorques(prevCompensateExtTorques_);
   }
 }
 
@@ -907,8 +932,21 @@ void G1RLQPController::updateDynamicConstraints()
 {
   solver().removeConstraintSet(dynamicsConstraint);
   dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(new mc_solver::DynamicsConstraint(
-      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_, true));
+      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_,
+      compensateExtTorques_));
   solver().addConstraintSet(dynamicsConstraint);
+}
+
+void G1RLQPController::setCompensateExtTorques(bool compensate)
+{
+  if(compensate == compensateExtTorques_)
+  {
+    return;
+  }
+  compensateExtTorques_ = compensate;
+  updateDynamicConstraints();
+  mc_rtc::log::info("[G1RLQPController] External torques (tau_ext) {} the dynamics constraint",
+                    compensate ? "added to" : "removed from");
 }
 
 void G1RLQPController::updateSelfCollisionConstraints()

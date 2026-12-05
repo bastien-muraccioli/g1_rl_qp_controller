@@ -18,5 +18,5 @@ struct G1RLQPController_Initial : mc_control::fsm::State
   void teardown(mc_control::fsm::Controller & ctl) override;
 
 private:
-  StateOverrides overrides_; // qpContacts, qpContactOffset
+  StateOverrides overrides_; // qpContacts, qpContactOffset, compensateExtTorques
 };

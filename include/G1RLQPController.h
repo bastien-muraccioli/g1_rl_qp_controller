@@ -101,7 +101,7 @@ struct FootTasks
 struct G1RLQPController;
 
 /** Optional controller settings of a test state, applied at start and restored at teardown:
- *  qpContacts, qpContactOffset (bool) */
+ *  qpContacts, qpContactOffset, compensateExtTorques (bool) */
 struct StateOverrides
 {
   void configure(const mc_rtc::Configuration & config);
@@ -109,8 +109,8 @@ struct StateOverrides
   void restore(G1RLQPController & ctl);
 
 private:
-  std::optional<bool> qpContacts_, qpContactOffset_;
-  bool prevQPContacts_ = false, prevQPContactOffset_ = true;
+  std::optional<bool> qpContacts_, qpContactOffset_, compensateExtTorques_;
+  bool prevQPContacts_ = false, prevQPContactOffset_ = true, prevCompensateExtTorques_ = true;
 };
 
 struct G1RLQPController_DLLAPI G1RLQPController : public mc_control::fsm::Controller
@@ -222,6 +222,14 @@ struct G1RLQPController_DLLAPI G1RLQPController : public mc_control::fsm::Contro
     std::array<double, 2> frictionRatio = {0.0, 0.0}; // estimate |f_t| / fz
   } qpContacts;
 
+  /** @brief Whether the observed external torques tau_ext are in the dynamics constraint (M qdd + C - tau_ext = ...) */
+  bool compensateExtTorques() const noexcept
+  {
+    return compensateExtTorques_;
+  }
+  /** @brief Add/remove tau_ext from the dynamics constraint (re-creates the constraint if it changes) */
+  void setCompensateExtTorques(bool compensate);
+
 private:
   mc_rtc::Configuration config_;
 
@@ -259,6 +267,7 @@ private:
   double velPercent_ = 0.9; // Percentage of the max velocity taking account in the joint velocity constraint.
   double dsPercent_ = 0.01; // Percentage of the max joint range taking account in the joint position limit constraint.
   double diPercent_ = 0.1; // Doesn't matter since di > ds. This variable is not used in the constraint dynamics.
+  bool compensateExtTorques_ = true; // tau_ext in the dynamics constraint (compensate_ext_torques)
 
   // --- CBF Gains ---
   // More details are explained in the paper cf. Readme.md.
