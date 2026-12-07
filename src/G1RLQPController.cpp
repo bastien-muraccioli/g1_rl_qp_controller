@@ -1,5 +1,6 @@
 #include "G1RLQPController.h"
 
+#include <RBDyn/Jacobian.h>
 #include <RBDyn/MultiBodyConfig.h>
 
 #include <mc_rtc/gui.h>
@@ -9,12 +10,17 @@
 #include <mc_joystick_plugin/joystick_inputs.h>
 #include <termios.h>
 
+#include <algorithm>
 #include <cmath>
 
 G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm, double dt, const mc_rtc::Configuration & config)
 : mc_control::fsm::Controller(rm, dt, config, Backend::TVM)
 {
   config_ = config;
+  if(config_.has("compensate_ext_torques"))
+  {
+    compensateExtTorques_ = config_("compensate_ext_torques");
+  }
 
   // Initialize Constraints
   //  These defaults provide joint-limit and self-collision protection
@@ -23,8 +29,11 @@ G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm, double dt, const
   // Remove the default posture task created by the FSM
   solver().removeTask(getPostureTask(robot().name()));
   // Initialize Task
+  // Low weight: the Cartesian feet tasks (feet_tasks/weight) have priority when they are active
+  const double torqueJointWeight =
+      config_.has("torque_joint_weight") ? static_cast<double>(config_("torque_joint_weight")) : 10.0;
   torqueJointTask = std::make_shared<mc_tasks::TorqueJointTask>(solver(), robot().robotIndex(), 100.0,
-                                                                1); // TODO(robot): tune stiffness/weight
+                                                                torqueJointWeight); // TODO(robot): tune stiffness
   if(auto p = hierarchyPriority("torque_joint_task"))
   {
     torqueJointTask->priority(*p);
@@ -33,6 +42,9 @@ G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm, double dt, const
   initializeRobotBasics();
 
   rlRuntime_.configure(config_, *this, torqueJointTask);
+  initializeFeetTasks();
+  initializeContactEstimation();
+  initializeQPContacts();
 
   addGui();
   addLog();
@@ -50,7 +62,10 @@ bool G1RLQPController::run()
     RLuseKeyboardInputs();
 
   if(printLimits_) computeLimits();
+  updateFootContacts(); // no-op if the anchor frame function already did it in this iteration
+  updateQPContacts();
   bool run = mc_control::fsm::Controller::run(mc_solver::FeedbackType::ClosedLoopIntegrateReal);
+  ++iteration_;
   if(byPassQPControl()) // Run RL without taking the QP into account
   {
     return true;
@@ -207,6 +222,97 @@ void G1RLQPController::initializeRobotBasics()
   }
 }
 
+void G1RLQPController::initializeFeetTasks()
+{
+  const mc_rtc::Configuration c = config_.has("feet_tasks") ? config_("feet_tasks") : mc_rtc::Configuration{};
+  std::vector<std::string> frames = {"left_ankle_roll_link", "right_ankle_roll_link"};
+  if(c.has("frames"))
+  {
+    frames = c("frames").operator std::vector<std::string>();
+  }
+  if(frames.size() != 2)
+  {
+    mc_rtc::log::error_and_throw("[G1RLQPController] feet_tasks: frames must hold [left, right], got {} frames",
+                                 frames.size());
+  }
+  if(c.has("weight"))
+  {
+    feetTasksWeight = c("weight");
+  }
+  const double weight = feetTasksWeight;
+  // Priority level (hierarchy: feet_tasks), by default the one of the TorqueJointTask: the feet tasks are above it
+  // through their weight
+  auto feetPriority = hierarchyPriority("feet_tasks");
+  if(!feetPriority)
+  {
+    feetPriority = hierarchyPriority("torque_joint_task");
+  }
+
+  const auto & mb = robot().mb();
+  legJoints.clear();
+  for(size_t i = 0; i < feet.size(); ++i)
+  {
+    auto & foot = feet[i];
+    foot.frame = frames[i];
+    if(!robot().hasFrame(foot.frame))
+    {
+      mc_rtc::log::error_and_throw("[G1RLQPController] Foot frame {} not found in {}", foot.frame, robot().name());
+    }
+    const auto & frame = robot().frame(foot.frame);
+
+    // Actuated joints on the path from the floating base to the foot
+    foot.legJoints.clear();
+    rbd::Jacobian jac(mb, frame.body());
+    for(int jIdx : jac.jointsPath())
+    {
+      const auto & joint = mb.joint(jIdx);
+      if(joint.dof() == 1)
+      {
+        foot.legJoints.push_back(joint.name());
+      }
+    }
+    legJoints.insert(legJoints.end(), foot.legJoints.begin(), foot.legJoints.end());
+    mc_rtc::log::info("[G1RLQPController] Foot {}: {} leg joints", foot.frame, foot.legJoints.size());
+
+    foot.wrenchTask = std::make_shared<mc_tasks::WrenchTask>(frame, weight);
+    foot.staticWrenchTask = std::make_shared<mc_tasks::StaticWrenchTask>(frame, weight);
+    if(feetPriority)
+    {
+      foot.wrenchTask->priority(*feetPriority);
+      foot.staticWrenchTask->priority(*feetPriority);
+    }
+  }
+  tauRL_ = Eigen::VectorXd::Zero(mb.nrDof());
+}
+
+void G1RLQPController::updateFeetTargets()
+{
+  // Real state: the FSM states run before the solver resets robot() to realRobot() (ClosedLoopIntegrateReal), so
+  // robot() still holds the integrated state q + qdot dt, qdot + qddot dt of the previous iteration here. Its qdot
+  // contains the previous predicted qddot, which is ill-determined on the light distal joints (ankle roll,
+  // H_ii ~ 4e-4 kg m^2): Kd qdot would feed it back into the feet targets with a one-step delay and a gain
+  // Kd dt / H_ii >> 1. The TorqueJointTask is updated after the reset and uses the real state too.
+  const auto & mb = realRobot().mb();
+  const auto & mbc = realRobot().mbc();
+  const auto & q_rl = rlRuntime_.q_rl();
+  const auto & kp = rlRuntime_.kp();
+  const auto & kd = rlRuntime_.kd();
+
+  // tau_d = Kp (q_rl - q) - Kd qdot, same law and state as the TorqueJointTask
+  tauRL_.setZero(mb.nrDof());
+  for(size_t i = 0; i < jointNames.size(); ++i)
+  {
+    const auto jIdx = static_cast<int>(robot().jointIndexByName(jointNames[i]));
+    const auto ju = static_cast<size_t>(jIdx);
+    if(mbc.q[ju].empty())
+    {
+      continue;
+    }
+    const auto k = static_cast<Eigen::Index>(i);
+    tauRL_(mb.jointPosInDof(jIdx)) = kp(k) * (q_rl(k) - mbc.q[ju][0]) - kd(k) * mbc.alpha[ju][0];
+  }
+}
+
 bool G1RLQPController::byPassQPControl()
 {
   if(rlRuntime_.useQP()) return false; // QP is not bypassed, do nothing
@@ -262,10 +368,56 @@ void G1RLQPController::addLog()
   logger().addLogEntry("G1RLQPController_RL_update_count", [this]() { return rlRuntime_.policyUpdateCount(); });
 
   rlRuntime_.addLogObs(*this);
+
+  // Joint torque target of the feet tasks (their wrench targets are logged by the tasks)
+  logger().addLogEntry("G1RLQPController_RL_tau_d", [this]() { return tauRL_; });
+
+  // Contact estimation (anchor frame and contact-aware feet tasks)
+  const std::array<std::string, 2> sides = {"left", "right"};
+  for(size_t i = 0; i < footContacts.size(); ++i)
+  {
+    const auto prefix = "G1RLQPController_contact_" + sides[i];
+    logger().addLogEntry(prefix + "_wrench", [this, i]() { return footContacts[i].wrench; });
+    logger().addLogEntry(prefix + "_normalForce", [this, i]() { return footContacts[i].normalForce; });
+    logger().addLogEntry(prefix + "_level", [this, i]() { return footContacts[i].level; });
+  }
+  logger().addLogEntry("G1RLQPController_contact_leftLoadRatio", [this]() { return leftLoadRatio; });
+  logger().addLogEntry("G1RLQPController_contact_anchor", [this]() { return contactAnchorTf_; });
+  logger().addLogEntry("G1RLQPController_contact_left_detected", [this]() { return qpContacts.detected[0]; });
+  logger().addLogEntry("G1RLQPController_contact_right_detected", [this]() { return qpContacts.detected[1]; });
+  for(size_t i = 0; i < qpContacts.active.size(); ++i)
+  {
+    const auto prefix = "G1RLQPController_qpContact_" + sides[i];
+    logger().addLogEntry(prefix + "_active", [this, i]() { return qpContacts.active[i]; });
+    logger().addLogEntry(prefix + "_offset", [this, i]() { return qpContacts.offset[i]; });
+    logger().addLogEntry(prefix + "_estimate", [this, i]() { return qpContacts.estimate[i]; });
+    logger().addLogEntry(prefix + "_cop", [this, i]() -> const Eigen::Vector2d & { return qpContacts.cop[i]; });
+    logger().addLogEntry(prefix + "_frictionRatio", [this, i]() { return qpContacts.frictionRatio[i]; });
+  }
 }
 
 void G1RLQPController::addGui()
 {
+  gui()->addElement({"G1RLQPController", "Contacts"},
+                    mc_rtc::gui::Label("Left normal force [N]", [this]() { return footContacts[0].normalForce; }),
+                    mc_rtc::gui::Label("Right normal force [N]", [this]() { return footContacts[1].normalForce; }),
+                    mc_rtc::gui::Label("Left contact level", [this]() { return footContacts[0].level; }),
+                    mc_rtc::gui::Label("Right contact level", [this]() { return footContacts[1].level; }),
+                    mc_rtc::gui::Label("Left load ratio (anchor)", [this]() { return leftLoadRatio; }),
+                    mc_rtc::gui::Checkbox(
+                        "QP contacts", [this]() { return qpContacts.enabled; },
+                        [this]() { qpContacts.enabled = !qpContacts.enabled; }),
+                    mc_rtc::gui::Checkbox(
+                        "QP contact force offset", [this]() { return qpContacts.useOffset; },
+                        [this]() { qpContacts.useOffset = !qpContacts.useOffset; }),
+                    mc_rtc::gui::Label("QP contacts [left, right]", [this]()
+                                       { return fmt::format("[{}, {}]", qpContacts.active[0], qpContacts.active[1]); }),
+                    mc_rtc::gui::NumberInput(
+                        "Force low [N]", [this]() { return contactForceLow_; },
+                        [this](double v) { contactForceLow_ = std::min(v, contactForceHigh_ - 1.0); }),
+                    mc_rtc::gui::NumberInput(
+                        "Force high [N]", [this]() { return contactForceHigh_; },
+                        [this](double v) { contactForceHigh_ = std::max(v, contactForceLow_ + 1.0); }));
   gui()->addElement(
       {"G1RLQPController", "Policy"},
       mc_rtc::gui::Label("Current policy", [this]() { return rlRuntime_.currentPolicyName(); }),
@@ -293,6 +445,9 @@ void G1RLQPController::addGui()
       {"G1RLQPController", "Control"},
       mc_rtc::gui::Button("Toggle QP Control", [this]() { rlRuntime_.setUseQP(!rlRuntime_.useQP()); }),
       mc_rtc::gui::Label("QP Control", [this]() { return rlRuntime_.useQP() ? "Enforced" : "Bypassed"; }),
+      mc_rtc::gui::Checkbox(
+          "External torques in the dynamics (tau_ext)", [this]() { return compensateExtTorques_; },
+          [this]() { setCompensateExtTorques(!compensateExtTorques_); }),
       mc_rtc::gui::Button("Toggle print joint limits", [this]() { printLimits_ = !printLimits_; }),
       mc_rtc::gui::Label("Print joint limits", [this]() { return printLimits_ ? "Enabled" : "Disabled"; }),
       mc_rtc::gui::NumberInput(
@@ -460,38 +615,341 @@ void G1RLQPController::computeLimits()
   }
 }
 
-std::pair<sva::PTransformd, Eigen::Vector3d> G1RLQPController::createContactAnchor(const mc_rbdyn::Robot & anchorRobot)
+void G1RLQPController::initializeContactEstimation()
 {
-  sva::PTransformd X_foot_r = anchorRobot.bodyPosW("right_ankle_roll_link");
-  sva::PTransformd X_foot_l = anchorRobot.bodyPosW("left_ankle_roll_link");
-
-  sva::MotionVecd v_foot_r = anchorRobot.bodyVelW("right_ankle_roll_link");
-  sva::MotionVecd v_foot_l = anchorRobot.bodyVelW("left_ankle_roll_link");
-
-  int right_knee_index = int(robot().jointIndexByName("right_knee_joint")) + 5;
-  int left_knee_index = int(robot().jointIndexByName("left_knee_joint")) + 5;
-  double tau_ext_knee_r = abs(robot().externalTorques()[right_knee_index]);
-  double tau_ext_knee_l = abs(robot().externalTorques()[left_knee_index]);
-  double leftFootRatio = tau_ext_knee_l / (tau_ext_knee_r + tau_ext_knee_l);
-  if(tau_ext_knee_r + tau_ext_knee_l < 0.02)
+  if(config_.has("contact_estimation"))
   {
-    leftFootRatio = 0.5;
+    const auto c = config_("contact_estimation");
+    if(c.has("force_low"))
+    {
+      contactForceLow_ = c("force_low");
+    }
+    if(c.has("force_high"))
+    {
+      contactForceHigh_ = c("force_high");
+    }
+    if(c.has("pinv_damping"))
+    {
+      contactPinvDamping_ = c("pinv_damping");
+    }
+  }
+  if(contactForceHigh_ <= contactForceLow_)
+  {
+    mc_rtc::log::error_and_throw("[G1RLQPController] contact_estimation: force_high ({}) must be > force_low ({})",
+                                 contactForceHigh_, contactForceLow_);
+  }
+  for(auto & fc : footContacts)
+  {
+    fc = FootContact{};
+  }
+  leftLoadRatio = 0.5;
+}
+
+void G1RLQPController::updateFootContacts()
+{
+  if(contactIteration_ == iteration_)
+  {
+    return;
+  }
+  contactIteration_ = iteration_;
+
+  const auto & rob = robot(); // same state and external torques as the previous knee-torque ratio
+  const auto & tauExt = rob.externalTorques();
+  const auto & mb = rob.mb();
+  const auto & mbc = rob.mbc();
+
+  double sum = 0.0;
+  for(size_t i = 0; i < feet.size(); ++i)
+  {
+    auto & fc = footContacts[i];
+    double fn = 0.0;
+    if(tauExt.size() == mb.nrDof() && !feet[i].frame.empty())
+    {
+      const auto & frame = rob.frame(feet[i].frame);
+      const auto & legJoints = feet[i].legJoints;
+      // Body Jacobian (body frame) restricted to the leg joints: depends on the leg encoders only
+      rbd::Jacobian jac(mb, frame.body());
+      const Eigen::MatrixXd & Jb = jac.bodyJacobian(mb, mbc);
+      Eigen::MatrixXd J(6, static_cast<Eigen::Index>(legJoints.size()));
+      Eigen::VectorXd tau(J.cols());
+      const auto & path = jac.jointsPath();
+      int col = 0;
+      Eigen::Index k = 0;
+      for(int jIdx : path)
+      {
+        const int dof = mb.joint(jIdx).dof();
+        if(dof == 1)
+        {
+          J.col(k) = Jb.col(col);
+          tau(k) = tauExt(mb.jointPosInDof(jIdx));
+          ++k;
+        }
+        col += dof;
+      }
+      // tau_ext,leg = J^T f  ->  f = (J J^T + lambda^2 I)^{-1} J tau_ext,leg (body frame, body origin)
+      const double l2 = contactPinvDamping_ * contactPinvDamping_;
+      const Eigen::Matrix6d A = J * J.transpose() + l2 * Eigen::Matrix6d::Identity();
+      const Eigen::Vector6d f = A.ldlt().solve(J * tau);
+      // Express it in the foot frame (sole normal = frame z)
+      fc.wrench = frame.X_b_f().dualMul(sva::ForceVecd(f));
+      fn = std::max(0.0, fc.wrench.force().z());
+    }
+    fc.normalForce = fn; // no filtering: the contact switch must not be delayed
+    fc.level = std::clamp((fc.normalForce - contactForceLow_) / (contactForceHigh_ - contactForceLow_), 0.0, 1.0);
+    sum += fc.normalForce;
+  }
+  // Both feet unloaded (flight, or no external torque estimate): keep the anchor between the feet
+  leftLoadRatio = sum > contactForceLow_ ? footContacts[0].normalForce / sum : 0.5;
+}
+
+void G1RLQPController::initializeQPContacts()
+{
+  auto & qc = qpContacts;
+  if(config_.has("qp_contacts"))
+  {
+    const auto c = config_("qp_contacts");
+    if(c.has("enabled"))
+    {
+      qc.enabled = c("enabled");
+    }
+    if(c.has("surfaces"))
+    {
+      const std::vector<std::string> surfaces = c("surfaces");
+      if(surfaces.size() != 2)
+      {
+        mc_rtc::log::error_and_throw("[G1RLQPController] qp_contacts: surfaces must hold [left, right]");
+      }
+      qc.surfaces = {surfaces[0], surfaces[1]};
+    }
+    if(c.has("env_robot"))
+    {
+      qc.envRobot = static_cast<std::string>(c("env_robot"));
+    }
+    if(c.has("env_surface"))
+    {
+      qc.envSurface = static_cast<std::string>(c("env_surface"));
+    }
+    if(c.has("friction"))
+    {
+      qc.friction = c("friction");
+    }
+    if(c.has("add_force"))
+    {
+      qc.addForce = c("add_force");
+    }
+    if(c.has("remove_force"))
+    {
+      qc.removeForce = c("remove_force");
+    }
+    if(c.has("offset"))
+    {
+      qc.useOffset = c("offset");
+    }
+    if(c.has("cop_margin"))
+    {
+      qc.copMargin = c("cop_margin");
+    }
+    if(c.has("cop_keep_margin"))
+    {
+      qc.copKeepMargin = c("cop_keep_margin");
+    }
+    if(c.has("friction_margin"))
+    {
+      qc.frictionMargin = c("friction_margin");
+    }
+  }
+  if(qc.copKeepMargin >= qc.copMargin)
+  {
+    mc_rtc::log::error_and_throw("[G1RLQPController] qp_contacts: cop_keep_margin ({}) must be < cop_margin ({})",
+                                 qc.copKeepMargin, qc.copMargin);
+  }
+  if(qc.addForce <= qc.removeForce)
+  {
+    mc_rtc::log::error_and_throw("[G1RLQPController] qp_contacts: add_force ({}) must be > remove_force ({})",
+                                 qc.addForce, qc.removeForce);
+  }
+  for(size_t i = 0; i < qc.surfaces.size(); ++i)
+  {
+    const auto & name = qc.surfaces[i];
+    if(!robot().hasSurface(name))
+    {
+      mc_rtc::log::error_and_throw("[G1RLQPController] qp_contacts: no surface {} in {}", name, robot().name());
+    }
+    // Sole bounds in the surface frame (CoP limits of the contact), from the surface points (body frame)
+    const sva::PTransformd X_s_b = robot().frame(name).X_b_f().inv();
+    qc.copMin[i] = Eigen::Vector2d::Constant(std::numeric_limits<double>::infinity());
+    qc.copMax[i] = -qc.copMin[i];
+    const mc_rbdyn::Surface & surface = robot().surface(name);
+    for(const auto & X_b_p : surface.points())
+    {
+      const Eigen::Vector2d p = (X_b_p * X_s_b).translation().head<2>();
+      qc.copMin[i] = qc.copMin[i].cwiseMin(p);
+      qc.copMax[i] = qc.copMax[i].cwiseMax(p);
+    }
+    mc_rtc::log::info("[G1RLQPController] qp_contacts: {} sole x [{:.3f}, {:.3f}] y [{:.3f}, {:.3f}]", name,
+                      qc.copMin[i].x(), qc.copMax[i].x(), qc.copMin[i].y(), qc.copMax[i].y());
+  }
+  // The kinematic contact constraint comes from the configuration (constraints: type contact, acceleration)
+  bool hasContactConstraint = false;
+  for(const auto & c : config_("constraints", std::vector<mc_rtc::Configuration>{}))
+  {
+    if(c.has("type") && static_cast<std::string>(c("type")) == "contact")
+    {
+      hasContactConstraint = true;
+    }
+  }
+  if(!hasContactConstraint)
+  {
+    mc_rtc::log::warning("[G1RLQPController] qp_contacts: no contact constraint in the configuration, the QP contact "
+                         "forces would act as free actuators (add constraints: [{{type: contact, contactType: "
+                         "acceleration}}])");
+  }
+  mc_rtc::log::info("[G1RLQPController] QP foot contacts {} (add > {} N, remove < {} N, offset {})",
+                    qc.enabled ? "enabled" : "disabled", qc.addForce, qc.removeForce, qc.useOffset);
+}
+
+void G1RLQPController::updateQPContacts()
+{
+  auto & qc = qpContacts;
+  // Contact wrench estimate in each surface frame (leg-joint estimate, foot frame -> body frame -> surface frame)
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    if(feet[i].frame.empty())
+    {
+      qc.estimate[i] = sva::ForceVecd::Zero();
+      continue;
+    }
+    const auto & footFrame = robot().frame(feet[i].frame);
+    const sva::ForceVecd wBody = footFrame.X_b_f().transMul(footContacts[i].wrench);
+    qc.estimate[i] = robot().frame(qc.surfaces[i]).X_b_f().dualMul(wBody);
   }
 
-  Eigen::VectorXd w_r = X_foot_r.translation();
-  Eigen::VectorXd w_l = X_foot_l.translation();
-  Eigen::VectorXd contact_anchor = (w_r * (1 - leftFootRatio) + w_l * leftFootRatio);
-  Eigen::VectorXd anchor_vel = (v_foot_r.linear() * (1 - leftFootRatio) + v_foot_l.linear() * leftFootRatio);
-  contactAnchorTf_ = sva::PTransformd(Eigen::Matrix3d::Identity(), contact_anchor);
+  // A flat sole contact is kept while the estimated wrench is in its contact wrench cone: normal force, CoP in the
+  // sole and friction. Outside of it the foot is rolling (heel/toe) or slipping and a fixed contact (zero
+  // acceleration, CoP in the sole) would fight the motion: the foot goes back to the model without QP contact.
+  bool changed = false;
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    const auto & w = qc.estimate[i];
+    const double fz = w.force().z();
+    qc.cop[i] = fz > 1e-6 ? Eigen::Vector2d(-w.couple().y() / fz, w.couple().x() / fz) : Eigen::Vector2d::Zero();
+    qc.frictionRatio[i] = fz > 1e-6 ? w.force().head<2>().norm() / fz : std::numeric_limits<double>::infinity();
+    auto inSole = [&](double margin)
+    {
+      return qc.cop[i].x() > qc.copMin[i].x() + margin && qc.cop[i].x() < qc.copMax[i].x() - margin
+             && qc.cop[i].y() > qc.copMin[i].y() + margin && qc.cop[i].y() < qc.copMax[i].y() - margin;
+    };
+    const bool keep = fz > qc.removeForce && inSole(qc.copKeepMargin) && qc.frictionRatio[i] < qc.friction;
+    const bool add = fz > qc.addForce && inSole(qc.copMargin) && qc.frictionRatio[i] < qc.frictionMargin * qc.friction;
+    // Contact detection (used by the QP contacts)
+    qc.detected[i] = qc.detected[i] ? keep : add;
+    const bool want = qc.enabled && qc.detected[i];
+    if(want == qc.active[i])
+    {
+      continue;
+    }
+    if(want)
+    {
+      addContact({robot().name(), qc.envRobot, qc.surfaces[i], qc.envSurface, qc.friction});
+    }
+    else
+    {
+      removeContact({robot().name(), qc.envRobot, qc.surfaces[i], qc.envSurface});
+    }
+    qc.active[i] = want;
+    changed = true;
+  }
+  // Apply the contact changes now so that the offsets below reach the contacts solved in this iteration
+  if(changed)
+  {
+    updateContacts();
+  }
 
-  return {contactAnchorTf_, anchor_vel};
+  auto & dyn = dynamicsConstraint->dynamicFunction();
+  for(size_t i = 0; i < qc.active.size(); ++i)
+  {
+    qc.offset[i] = qc.active[i] && qc.useOffset ? qc.estimate[i] : sva::ForceVecd::Zero();
+    if(qc.active[i])
+    {
+      dyn.contactForceOffset(robot().frame(qc.surfaces[i]), qc.offset[i]);
+    }
+  }
+}
+
+void StateOverrides::configure(const mc_rtc::Configuration & config)
+{
+  if(config.has("qpContacts"))
+  {
+    qpContacts_ = static_cast<bool>(config("qpContacts"));
+  }
+  if(config.has("qpContactOffset"))
+  {
+    qpContactOffset_ = static_cast<bool>(config("qpContactOffset"));
+  }
+  if(config.has("compensateExtTorques"))
+  {
+    compensateExtTorques_ = static_cast<bool>(config("compensateExtTorques"));
+  }
+}
+
+void StateOverrides::apply(G1RLQPController & ctl, const std::string & state)
+{
+  prevQPContacts_ = ctl.qpContacts.enabled;
+  prevQPContactOffset_ = ctl.qpContacts.useOffset;
+  prevCompensateExtTorques_ = ctl.compensateExtTorques();
+  if(compensateExtTorques_)
+  {
+    ctl.setCompensateExtTorques(*compensateExtTorques_);
+  }
+  if(qpContacts_)
+  {
+    ctl.qpContacts.enabled = *qpContacts_;
+  }
+  if(qpContactOffset_)
+  {
+    ctl.qpContacts.useOffset = *qpContactOffset_;
+  }
+  mc_rtc::log::info("[{}] QP foot contacts {}, contact force offset {}, tau_ext in the dynamics {}", state,
+                    ctl.qpContacts.enabled, ctl.qpContacts.useOffset, ctl.compensateExtTorques());
+}
+
+void StateOverrides::restore(G1RLQPController & ctl)
+{
+  if(qpContacts_)
+  {
+    ctl.qpContacts.enabled = prevQPContacts_;
+  }
+  if(qpContactOffset_)
+  {
+    ctl.qpContacts.useOffset = prevQPContactOffset_;
+  }
+  if(compensateExtTorques_)
+  {
+    ctl.setCompensateExtTorques(prevCompensateExtTorques_);
+  }
+}
+
+std::pair<sva::PTransformd, Eigen::Vector3d> G1RLQPController::createContactAnchor(const mc_rbdyn::Robot & anchorRobot)
+{
+  updateFootContacts();
+  const auto & frameL = feet[0].frame.empty() ? std::string("left_ankle_roll_link") : feet[0].frame;
+  const auto & frameR = feet[1].frame.empty() ? std::string("right_ankle_roll_link") : feet[1].frame;
+  const auto & fL = anchorRobot.frame(frameL);
+  const auto & fR = anchorRobot.frame(frameR);
+
+  const double rho = leftLoadRatio; // same per-foot normal forces as the contact-aware feet tasks
+  const Eigen::Vector3d anchor = rho * fL.position().translation() + (1 - rho) * fR.position().translation();
+  const Eigen::Vector3d anchorVel = rho * fL.velocity().linear() + (1 - rho) * fR.velocity().linear();
+  contactAnchorTf_ = sva::PTransformd(Eigen::Matrix3d::Identity(), anchor);
+  return {contactAnchorTf_, anchorVel};
 }
 
 void G1RLQPController::updateDynamicConstraints()
 {
   solver().removeConstraintSet(dynamicsConstraint);
   dynamicsConstraint = mc_rtc::unique_ptr<mc_solver::DynamicsConstraint>(new mc_solver::DynamicsConstraint(
-      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_, true));
+      robots(), 0, {diPercent_, dsPercent_, 0.0, zeta_jointLimit_, lambda_jointLimit_}, velPercent_,
+      compensateExtTorques_));
   // Parts (position, velocity, acceleration, jerk, torque limits) and their priority levels
   if(auto hierarchy = config_.find("hierarchy"))
   {
@@ -513,6 +971,18 @@ std::optional<int> G1RLQPController::hierarchyPriority(const std::string & key) 
     }
   }
   return std::nullopt;
+}
+
+void G1RLQPController::setCompensateExtTorques(bool compensate)
+{
+  if(compensate == compensateExtTorques_)
+  {
+    return;
+  }
+  compensateExtTorques_ = compensate;
+  updateDynamicConstraints();
+  mc_rtc::log::info("[G1RLQPController] External torques (tau_ext) {} the dynamics constraint",
+                    compensate ? "added to" : "removed from");
 }
 
 void G1RLQPController::updateSelfCollisionConstraints()
