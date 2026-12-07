@@ -22,21 +22,33 @@ robot:
 
 # QP solver options (mc_rtc, TVM backend)
 solver:
+  # weighted (mc_rtc default): level 0 hard, levels >= 1 approximated with weights. Inequality constraints at a level
+  # >= 1 (joint limits, collisions) are soft: a slack variable makes them always feasible and their violation is
+  # penalized (soft_constraints below), so they cannot make the QP fail (see hierarchy below).
   # hierarchical: each priority level is solved in the null-space of the levels above (TVM with LexLS), constraints
-  # at a level > 0 are kept as strictly as possible, whatever the weights of the tasks below them (see hierarchy).
-  # weighted (mc_rtc default): level 0 hard, levels >= 1 approximated with weights; it rejects the inequalities at a
-  # priority > 0, so set every priority of the hierarchy below back to 0 for the constraints and 1 for the task.
-  scheme: hierarchical
-  # Weighted scheme that never fails on infeasible constraints: ProxQP (TVM built with TVM_WITH_PROXQP, superbuild
-  # option WITH_PROXQP) in elastic mode solves the problem with the closest feasible constraints (smallest l2 shift of
-  # every constraint, equalities included) instead of failing; relaxed solves are logged as QPSolver_relaxed.
-  # To use it: scheme: weighted, uncomment below, and set the priorities of the hierarchy and collisions to 0.
-  # qp: proxqp # default: TVM's default solver (QLD here)
-  # proxqp:
-  #   elastic: true
-  #   eps_abs: 1.0e-6
-  #   max_iter: 1000 # bounds the solve time of a hard or infeasible problem
-  #   warm_start: true
+  # at a level > 0 are kept as strictly as possible, whatever the weights of the tasks below them.
+  scheme: weighted # hierarchical: see hierarchy below for its priorities
+  # Inequality constraints with a priority > 0 (joint limits and self-collisions here, see hierarchy)
+  soft_constraints:
+    # Solve them as hard constraints first (as fast as at priority 0), and their soft version only when this fails
+    # (logged as QPSolver_relaxed): they are kept strictly whenever possible
+    hard_first: true
+    # constraint: one slack variable per constraint (its largest violation is penalized), keeps the fallback fast (~2 ms
+    # on a fall); row: one per row (~10 ms with QLD when many limits are active)
+    slack: constraint
+    # Weight of their violation when they are relaxed, relative to the tasks of their level: they share level 1 with the
+    # TorqueJointTask (weight 10, Nm) and the soft contacts (1e6, m/s^2). Their violation is an acceleration (rad/s^2,
+    # velocity dampers): 1e6 trades 1 rad/s^2 of violation for ~300 Nm of deviation from the TorqueJointTask.
+    weight: 1.0e6
+  # QP solver of the weighted scheme. default: TVM's default solver (QLD here). proxqp: ProxQP (TVM built with
+  # TVM_WITH_PROXQP, superbuild option WITH_PROXQP); with proxqp: {elastic: true} it also relaxes the hard constraints
+  # (level 0) when they are infeasible, but it is not real-time on such problems.
+  qp: proxqp
+  proxqp:
+    elastic: true
+    eps_abs: 1.0e-6
+    max_iter: 1000 # bounds the solve time of a hard or infeasible problem
+    warm_start: true
   # Status of the constraints after each solve: active rows (at a bound) and violations of every constraint
   # (kinematics, dynamics, collisions, contacts...). Off by default in mc_rtc.
   monitor_constraints:
@@ -47,7 +59,7 @@ solver:
 collisions:
   - type: collision
     useMinimal: true
-    priority: 1 # see hierarchy
+    priority: 1 # soft (weighted scheme), see hierarchy
 
 # Kinematic contact constraint (zero relative acceleration at the contacts) used by the QP foot contacts
 # (qp_contacts): without it the contact forces would act as free actuators. No effect while there is no contact.
@@ -176,20 +188,23 @@ qp_contacts:
   friction_margin: 0.8
   offset: true # F_hat_c; false: F_c is the change of the contact force with respect to the observed one
 
-# Priority levels of the QP (solver: scheme: hierarchical), 0 is the highest:
+# Priority levels of the QP, 0 is the highest (hard constraints):
 #   0: equation of motion, torque limits
 #   1: joint position limits, self-collisions (collisions: priority)
 #   2: joint velocity, acceleration and jerk limits
 #   3: TorqueJointTask, feet wrench tasks (above the TorqueJointTask through their weight, feet_tasks/weight)
-# A level is never degraded for a lower one: the task only uses the freedom left by the limits.
+# scheme: hierarchical, a level is never degraded for a lower one: the task only uses the freedom left by the limits.
+# scheme: weighted (below), the limits are soft constraints at level 1 with the tasks (solver/soft_constraints): only
+# the equation of motion and the torque limits are always hard, so the QP stays feasible whatever the state of the
+# robot (falls, limits already violated). The hierarchical values are in the comments.
 hierarchy:
   dynamics: # parts of the dynamics constraint: bool (enabled) or {enabled, priority}
     position: {priority: 1}
-    velocity: {priority: 2}
-    acceleration: {priority: 2}
-    jerk: {priority: 2}
+    velocity: {priority: 1} # hierarchical: 2
+    acceleration: {priority: 1} # hierarchical: 2
+    jerk: {priority: 1} # hierarchical: 2
     torque: {priority: 0}
-  torque_joint_task: 3
+  torque_joint_task: 1 # hierarchical: 3
   # feet_tasks: 3 # priority of the feet wrench tasks, default: the one of torque_joint_task
 
 policies_root: "@CMAKE_CURRENT_SOURCE_DIR@/policies"
