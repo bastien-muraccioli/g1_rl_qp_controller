@@ -27,6 +27,16 @@ solver:
   # weighted (mc_rtc default): level 0 hard, levels >= 1 approximated with weights; it rejects the inequalities at a
   # priority > 0, so set every priority of the hierarchy below back to 0 for the constraints and 1 for the task.
   scheme: hierarchical
+  # Weighted scheme that never fails on infeasible constraints: ProxQP (TVM built with TVM_WITH_PROXQP, superbuild
+  # option WITH_PROXQP) in elastic mode solves the problem with the closest feasible constraints (smallest l2 shift of
+  # every constraint, equalities included) instead of failing; relaxed solves are logged as QPSolver_relaxed.
+  # To use it: scheme: weighted, uncomment below, and set the priorities of the hierarchy and collisions to 0.
+  # qp: proxqp # default: TVM's default solver (QLD here)
+  # proxqp:
+  #   elastic: true
+  #   eps_abs: 1.0e-6
+  #   max_iter: 1000 # bounds the solve time of a hard or infeasible problem
+  #   warm_start: true
   # Status of the constraints after each solve: active rows (at a bound) and violations of every constraint
   # (kinematics, dynamics, collisions, contacts...). Off by default in mc_rtc.
   monitor_constraints:
